@@ -20,10 +20,9 @@ static const char *k26HomeNotifs[] = {
 // 私有类声明
 // =========================================================
 @interface SBIconView : UIView
-- (id)icon;
-- (UIView *)labelView;
 @end
-
+@interface SBIconImageView : UIView
+@end
 @interface SBIconLabelView : UIView
 @end
 
@@ -37,9 +36,6 @@ static BOOL    g_hideWidgetNames = NO;
 
 static const void *kLabelHiddenByUsKey = &kLabelHiddenByUsKey;
 
-// =========================================================
-// 加载偏好
-// =========================================================
 static void LoadPrefs(void) {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDomain];
     g_enabled         = [d objectForKey:@"enabled"]    ? [d boolForKey:@"enabled"]    : YES;
@@ -52,12 +48,14 @@ static void LoadPrefs(void) {
 }
 
 // =========================================================
-// 图标类型判断
+// 安全工具（彻底抛弃 KVC，防止异常崩溃）
 // =========================================================
-static BOOL IsWidgetView(SBIconView *iconView) {
+static BOOL IsWidgetViewSafe(SBIconView *iconView) {
     if (!iconView) return NO;
-    if ([iconView respondsToSelector:@selector(icon)]) {
-        id icon = [iconView icon];
+    Class cls = NSClassFromString(@"SBIconView");
+    Ivar iconIvar = class_getInstanceVariable(cls, "_icon");
+    if (iconIvar) {
+        id icon = object_getIvar(iconView, iconIvar);
         if (icon && [icon isKindOfClass:NSClassFromString(@"SBWidgetIcon")]) {
             return YES;
         }
@@ -65,71 +63,33 @@ static BOOL IsWidgetView(SBIconView *iconView) {
     return NO;
 }
 
-// 精确匹配：只在打开的文件夹容器内才返回 YES
-// 排除 SBRootFolderView（主屏幕根容器）
-static BOOL IsInOpenFolder(SBIconView *iconView) {
-    static NSSet *folderClasses = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        folderClasses = [NSSet setWithArray:@[
-            @"SBFolderView",
-            @"SBFloatyFolderView",
-            @"SBFolderControllerBackgroundView",
-            @"SBFolderScrollView",
-            @"SBFolderIconListView"
-        ]];
-    });
-    UIView *v = iconView.superview;
-    while (v) {
-        NSString *cls = NSStringFromClass([v class]);
-        if ([folderClasses containsObject:cls]) {
-            return YES;
+static UIView *GetIconImageViewSafe(SBIconView *iconView) {
+    if (!iconView) return nil;
+    for (UIView *sub in iconView.subviews) {
+        if ([sub isKindOfClass:NSClassFromString(@"SBIconImageView")]) return sub;
+        for (UIView *subsub in sub.subviews) {
+            if ([subsub isKindOfClass:NSClassFromString(@"SBIconImageView")]) return subsub;
         }
-        v = v.superview;
-    }
-    return NO;
-}
-
-// =========================================================
-// 获取内部子视图
-// =========================================================
-static UIView *GetIconImageView(SBIconView *iconView) {
-    static NSArray *keys = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        keys = @[@"_iconImageView", @"iconImageView", @"_imageView", @"imageView"];
-    });
-    for (NSString *key in keys) {
-        @try {
-            id v = [iconView valueForKey:key];
-            if (v && [v isKindOfClass:[UIView class]]) return v;
-        } @catch (NSException *e) {}
     }
     return nil;
 }
 
-static UIView *GetLabelView(SBIconView *iconView) {
-    UIView *labelView = nil;
-    @try {
-        labelView = [iconView valueForKey:@"_labelView"];
-    } @catch (NSException *e) {}
-    if (!labelView && [iconView respondsToSelector:@selector(labelView)]) {
-        labelView = [iconView labelView];
+static UIView *GetLabelViewSafe(SBIconView *iconView) {
+    if (!iconView) return nil;
+    for (UIView *sub in iconView.subviews) {
+        if ([sub isKindOfClass:NSClassFromString(@"SBIconLabelView")]) return sub;
     }
-    return labelView;
+    return nil;
 }
 
 // =========================================================
-// 标签隐藏 / 恢复（只处理我们隐藏过的）
+// 标签可见性
 // =========================================================
 static void SetLabelHiddenByUs(UIView *labelView, BOOL hide) {
     if (!labelView) return;
     labelView.hidden = hide;
     labelView.alpha  = hide ? 0.0 : 1.0;
-    objc_setAssociatedObject(labelView,
-                             kLabelHiddenByUsKey,
-                             hide ? @YES : nil,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(labelView, kLabelHiddenByUsKey, hide ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static BOOL WasLabelHiddenByUs(UIView *labelView) {
@@ -137,65 +97,50 @@ static BOOL WasLabelHiddenByUs(UIView *labelView) {
     return [objc_getAssociatedObject(labelView, kLabelHiddenByUsKey) boolValue];
 }
 
-static void RecurseLabels(UIView *view, BOOL hide, BOOL onlyIfOurs) {
-    for (UIView *sub in view.subviews) {
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([cls containsString:@"Label"] || [cls containsString:@"Legibility"]) {
-            if (hide) {
-                SetLabelHiddenByUs(sub, YES);
-            } else if (!onlyIfOurs || WasLabelHiddenByUs(sub)) {
-                SetLabelHiddenByUs(sub, NO);
-            }
-        }
-        RecurseLabels(sub, hide, onlyIfOurs);
-    }
-}
-
-// =========================================================
-// 应用标签可见性（幂等）
-// =========================================================
 static void ApplyLabelVisibility(SBIconView *iconView) {
     if (!iconView) return;
 
-    BOOL isWidget   = IsWidgetView(iconView);
+    BOOL isWidget   = IsWidgetViewSafe(iconView);
     BOOL mySwitchOn = g_enabled && (isWidget ? g_hideWidgetNames : g_hideAppNames);
 
-    UIView *labelView = GetLabelView(iconView);
+    UIView *labelView = GetLabelViewSafe(iconView);
 
     if (mySwitchOn) {
         if (labelView) SetLabelHiddenByUs(labelView, YES);
-        RecurseLabels(iconView, YES, NO);
     } else {
         if (labelView && WasLabelHiddenByUs(labelView)) {
             SetLabelHiddenByUs(labelView, NO);
         }
-        RecurseLabels(iconView, NO, YES);
     }
 }
 
 // =========================================================
-// 图标缩放（transform，幂等）
+// 图标缩放（底层 transform，防回弹，防背景变大）
 // =========================================================
-static void ApplyIconScale(SBIconView *iconView) {
-    if (!iconView) return;
+static void ApplyIconScaleToImageView(UIView *iv, SBIconView *iconView) {
+    if (!iv || !iconView) return;
 
-    UIView *iv = GetIconImageView(iconView);
-    if (!iv) return;
-
-    // 跳过：小组件、打开的文件夹内部
-    if (IsWidgetView(iconView) || IsInOpenFolder(iconView)) {
-        if (!CGAffineTransformIsIdentity(iv.transform)) {
-            iv.transform = CGAffineTransformIdentity;
+    // 跳过小组件
+    if (IsWidgetViewSafe(iconView)) {
+        if (!CATransform3DIsIdentity(iv.layer.transform)) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            iv.layer.transform = CATransform3DIdentity;
+            [CATransaction commit];
         }
         return;
     }
 
-    CGAffineTransform target = CGAffineTransformIdentity;
+    CATransform3D target = CATransform3DIdentity;
     if (g_enabled && g_iconScale != 1.0) {
-        target = CGAffineTransformMakeScale(g_iconScale, g_iconScale);
+        target = CATransform3DMakeScale(g_iconScale, g_iconScale, 1.0);
     }
-    if (!CGAffineTransformEqualToTransform(iv.transform, target)) {
-        iv.transform = target;
+    
+    if (!CATransform3DEqualToTransform(iv.layer.transform, target)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        iv.layer.transform = target;
+        [CATransaction commit];
     }
 }
 
@@ -206,10 +151,10 @@ static void RefreshIconViewsRecursive(UIView *view) {
     if (!view) return;
     if ([view isKindOfClass:NSClassFromString(@"SBIconView")]) {
         SBIconView *iv = (SBIconView *)view;
-        ApplyIconScale(iv);
+        UIView *imgV = GetIconImageViewSafe(iv);
+        if (imgV) ApplyIconScaleToImageView(imgV, iv);
         ApplyLabelVisibility(iv);
         [view setNeedsLayout];
-        [view layoutIfNeeded];
     }
     for (UIView *sub in view.subviews) {
         RefreshIconViewsRecursive(sub);
@@ -229,114 +174,58 @@ static void RefreshAllIcons(void) {
 }
 
 // =========================================================
-// Hook SBIconView
+// Hook 模块
 // =========================================================
-%hook SBIconView
+// 1. 底层兜底，防资源库闪回
+%hook SBIconImageView
+- (void)layoutSubviews {
+    %orig;
+    UIView *parent = self.superview;
+    while (parent && ![parent isKindOfClass:NSClassFromString(@"SBIconView")]) {
+        parent = parent.superview;
+    }
+    if (parent) {
+        ApplyIconScaleToImageView(self, (SBIconView *)parent);
+    }
+}
+- (void)didMoveToWindow {
+    %orig;
+    UIView *parent = self.superview;
+    while (parent && ![parent isKindOfClass:NSClassFromString(@"SBIconView")]) {
+        parent = parent.superview;
+    }
+    if (parent) {
+        ApplyIconScaleToImageView(self, (SBIconView *)parent);
+    }
+}
+%end
 
+// 2. 主容器，处理缩放和名字
+%hook SBIconView
 - (void)prepareForReuse {
     %orig;
-    UIView *iv = GetIconImageView(self);
+    UIView *iv = GetIconImageViewSafe(self);
     if (iv) {
-        iv.transform = CGAffineTransformIdentity;
-    }
-    UIView *labelView = GetLabelView(self);
-    if (labelView && WasLabelHiddenByUs(labelView)) {
-        SetLabelHiddenByUs(labelView, NO);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        iv.layer.transform = CATransform3DIdentity;
+        [CATransaction commit];
     }
 }
 
 - (void)layoutSubviews {
     %orig;
-    ApplyIconScale(self);
+    UIView *iv = GetIconImageViewSafe(self);
+    if (iv) ApplyIconScaleToImageView(iv, self);
     ApplyLabelVisibility(self);
 }
 
 - (void)setIcon:(id)icon {
     %orig;
-    ApplyIconScale(self);
+    UIView *iv = GetIconImageViewSafe(self);
+    if (iv) ApplyIconScaleToImageView(iv, self);
     ApplyLabelVisibility(self);
 }
-
-- (void)setHidden:(BOOL)hidden {
-    %orig;
-    if (!hidden) {
-        ApplyIconScale(self);
-        ApplyLabelVisibility(self);
-    }
-}
-
-- (void)setAlpha:(CGFloat)alpha {
-    %orig;
-    if (alpha > 0.0) {
-        ApplyIconScale(self);
-        ApplyLabelVisibility(self);
-    }
-}
-
-%end
-
-// =========================================================
-// Hook SBIconLabelView
-// =========================================================
-%hook SBIconLabelView
-
-- (void)layoutSubviews {
-    %orig;
-    UIView *parent = self.superview;
-    while (parent && ![parent isKindOfClass:NSClassFromString(@"SBIconView")]) {
-        parent = parent.superview;
-    }
-    if (!parent) return;
-
-    SBIconView *iconView = (SBIconView *)parent;
-    BOOL isWidget   = IsWidgetView(iconView);
-    BOOL mySwitchOn = g_enabled && (isWidget ? g_hideWidgetNames : g_hideAppNames);
-
-    if (mySwitchOn) {
-        SetLabelHiddenByUs(self, YES);
-    } else if (WasLabelHiddenByUs(self)) {
-        SetLabelHiddenByUs(self, NO);
-    }
-}
-
-- (void)setAlpha:(CGFloat)alpha {
-    UIView *parent = self.superview;
-    while (parent && ![parent isKindOfClass:NSClassFromString(@"SBIconView")]) {
-        parent = parent.superview;
-    }
-    if (parent) {
-        SBIconView *iconView = (SBIconView *)parent;
-        BOOL isWidget   = IsWidgetView(iconView);
-        BOOL mySwitchOn = g_enabled && (isWidget ? g_hideWidgetNames : g_hideAppNames);
-        if (mySwitchOn) {
-            %orig(0.0);
-            objc_setAssociatedObject(self, kLabelHiddenByUsKey, @YES,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return;
-        }
-    }
-    %orig(alpha);
-}
-
-- (void)setHidden:(BOOL)hidden {
-    UIView *parent = self.superview;
-    while (parent && ![parent isKindOfClass:NSClassFromString(@"SBIconView")]) {
-        parent = parent.superview;
-    }
-    if (parent) {
-        SBIconView *iconView = (SBIconView *)parent;
-        BOOL isWidget   = IsWidgetView(iconView);
-        BOOL mySwitchOn = g_enabled && (isWidget ? g_hideWidgetNames : g_hideAppNames);
-        if (mySwitchOn) {
-            %orig(YES);
-            objc_setAssociatedObject(self, kLabelHiddenByUsKey, @YES,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return;
-        }
-    }
-    %orig(hidden);
-}
-
 %end
 
 // =========================================================
